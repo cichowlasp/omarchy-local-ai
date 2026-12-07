@@ -280,6 +280,24 @@ check("an Apple shortfall names the aurora boot parameters",
 (drm / "compatible").write_bytes(b"apple,j415s\0apple,arm-platform\0")
 check("a machine whose device tree names no Apple chip has no Apple GPU", a.apple_gpus(64, str(drm), str(drm)) == [])
 
+# An M3's GPU binds to the kernel's native G15 backend, a platform driver with its own name. Seen
+# on a 16-inch M3 Max (apple,j516c, apple,t6031), whose only render node is on aurora-g15.
+with tempfile.TemporaryDirectory() as g15_dir:
+  g15 = Path(g15_dir)
+  for driver, compatible, family in (("aurora-g15", b"apple,j516c\0apple,t6031\0apple,arm-platform\0", "apple-m3-max"),
+                                     ("asahi-g15", b"apple,j514m\0apple,t6034\0apple,arm-platform\0", "apple-m3-max"),
+                                     ("aurora-g15", b"apple,j516s\0apple,t6030\0apple,arm-platform\0", "apple-m3-pro")):
+    root = g15 / f"{driver}-{family}-{len(compatible)}"
+    (root / "drivers" / driver).mkdir(parents=True)
+    (root / "renderD128" / "device").mkdir(parents=True)
+    (root / "renderD128" / "device" / "driver").symlink_to(root / "drivers" / driver)
+    (root / "compatible").write_bytes(compatible)
+    with patch.object(a, "_read", side_effect=lambda p, d="": "" if p == "/proc/cmdline" else d):
+      found = a.apple_gpus(48, str(root), str(root))
+    check(f"an M3's GPU on the {driver} driver is the Apple GPU ({compatible.split(bytes(1))[1].decode()})",
+          len(found) == 1 and found[0]["family"] == family and found[0]["render_node"] == "/dev/dri/renderD128"
+          and found[0]["memory_gib"] == 24, str(found))
+
 # The AGX driver is a host package: the container mounts it, and the host libraries it loads,
 # because a slim image carries neither Mesa nor those libraries.
 ldd = """\tlinux-vdso.so.1 (0x0000fffff0000000)

@@ -99,7 +99,8 @@ An Intel GPU is integrated graphics on the `xe` kernel driver (Lunar Lake and ne
 `INTEL_FAMILIES` or else `intel-xe-<device id>`, addressing
 three quarters of RAM up to the kernel's `ttm.pages_limit`; `use` raises that limit as it does for a unified AMD GPU, so a model fits by the three quarters. An Apple Silicon GPU on Linux is the
 SoC's integrated one, a render node whose driver is `apple`, `asahi` or `aurora` depending on the
-kernel, named by its chip (`apple-m1-pro`, `apple-m4-pro`, …) from the device tree. Its heap is
+kernel (`asahi-g15` or `aurora-g15` on an M3), named by its chip (`apple-m1-pro`, `apple-m4-pro`, …)
+from the device tree. Its heap is
 bounded device-wide by `aurora.mem_limit_pct` and per client by `aurora.client_mem_limit_pct`
 (both default to half of RAM; a client value of 0 means the device limit), neither of which a
 runtime raises. The driver reports the device limit, the per-client limit and what userspace has

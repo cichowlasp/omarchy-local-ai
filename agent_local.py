@@ -142,11 +142,14 @@ VENDORS = ("amd", "intel", "nvidia", "apple")
 # one DRM render node whose driver is `apple`, `asahi` or `aurora` depending on the kernel, with
 # unified memory reached through Vulkan (Mesa). The family names the SoC chip, from the device
 # tree's compatible strings, so measurements key on the chip the way the hardware names it.
-APPLE_GPU_DRIVERS = ("apple", "asahi", "aurora")
+# An M3's GPU (G15) binds to the kernel's native G15 backend, whose platform driver has a name
+# of its own: `asahi-g15` on 7.2 and `aurora-g15` on 7.3. Its clients still report `aurora`.
+# The M3 Max is two chips: t6031 with 16 CPU and 40 GPU cores, t6034 with 14 and 30.
+APPLE_GPU_DRIVERS = ("apple", "asahi", "aurora", "asahi-g15", "aurora-g15")
 APPLE_CHIPS = {
   "t8103": "apple-m1", "t6000": "apple-m1-pro", "t6001": "apple-m1-max", "t6002": "apple-m1-ultra",
   "t8112": "apple-m2", "t6020": "apple-m2-pro", "t6021": "apple-m2-max", "t6022": "apple-m2-ultra",
-  "t8122": "apple-m3", "t6030": "apple-m3-pro", "t6034": "apple-m3-max",
+  "t8122": "apple-m3", "t6030": "apple-m3-pro", "t6031": "apple-m3-max", "t6034": "apple-m3-max",
   "t8132": "apple-m4", "t6040": "apple-m4-pro", "t6041": "apple-m4-max",
 }
 # The kernel lets the Apple GPU address `aurora.mem_limit_pct` percent of RAM (device-wide) and
