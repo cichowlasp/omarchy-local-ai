@@ -353,6 +353,8 @@ check("an Apple model that loaded holding next to no GPU memory is refused as ru
 with patch.object(a, "unit_props", side_effect=AssertionError("not asked")):
   check("other GPUs and models that take no GPU memory aren't checked",
         a.check_gpu_used("m", {"peak_gpu_gib": 18}, {"vendor": "amd"}) is None and a.check_gpu_used("m", {"peak_gpu_gib": 0}, {"vendor": "apple"}) is None)
+  check("an image, video or music server that loads lazily isn't GPU-checked",
+        a.check_gpu_used("m", {"peak_gpu_gib": 18}, {"vendor": "apple"}, runtime={"api": "sdcpp"}) is None)
 
 
 # Weak display-only AMD iGPUs (< 8 CUs, e.g. Radeon 610M / gfx1036) are excluded, while

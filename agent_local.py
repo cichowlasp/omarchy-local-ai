@@ -4708,7 +4708,7 @@ def activate(manifest, recipe, runtime, gpu, key, catalog, profile):
     write_status(catalog, profile, {rid: "activating"}, pending={rid: manifest})
     load_seconds = start_unit(rid)
     post_start_checks(rid, key, runtime)
-    check_gpu_used(rid, manifest["variant"], gpu)
+    check_gpu_used(rid, manifest["variant"], gpu, runtime=runtime)
   except (LocalError, subprocess.CalledProcessError) as error:
     stop_unit(rid)
     write_unit_files(rid, previous_text)
@@ -5612,11 +5612,15 @@ def apple_gpu_used_bytes(proc="/proc", pids=None):
   return sum(private for private, _ in clients.values()) + max((shared for _, shared in clients.values()), default=0)
 
 
-def check_gpu_used(rid, variant, gpu, cgroup_root="/sys/fs/cgroup", proc="/proc"):
+def check_gpu_used(rid, variant, gpu, cgroup_root="/sys/fs/cgroup", proc="/proc", runtime=None):
   """A server that finds no Vulkan device loads the model on the CPU and still reports healthy, at
   a fraction of the speed. On an Apple GPU, whose driver must match the running kernel, a model
-  that should hold GPU memory and holds next to none is refused instead."""
+  that should hold GPU memory and holds next to none is refused instead. Image, video and music
+  servers report healthy before they load their weights, so only an `openai` (llama-server)
+  runtime is checked; the others would trip the threshold while still lazy-loading."""
   if gpu.get("vendor") != "apple" or variant.get("peak_gpu_gib", 0) <= 0:
+    return
+  if runtime is not None and runtime.get("api", "openai") != "openai":
     return
   cgroup = unit_props(rid, "ControlGroup").get("ControlGroup", "")
   pids = cgroup_pids(cgroup, cgroup_root) if cgroup else []
@@ -5965,7 +5969,7 @@ def _start(args, catalog, profile):
       raise
     manifest.pop("unchecked")
   try:
-    check_gpu_used(rid, manifest["variant"], gpu)
+    check_gpu_used(rid, manifest["variant"], gpu, runtime=manifest.get("runtime") or {})
   except LocalError as error:
     stop_unit(rid)
     record_error(rid, error.short)
