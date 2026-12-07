@@ -103,6 +103,12 @@ for name, args, fragment in (("a reserved flag", ["--host"], "reserved"), ("an i
   changed["server"] = {"args": ["--threads", "4"]}
   changed["variant"] = [dict(variant, args=args)]
   check(f"variant args reject {name}", any(".variant[0].args" in e and fragment in e for e in a.validate_recipe("model", changed, {"server": runtime})))
+changed = copy.deepcopy(recipe)
+changed["variant"] = [variant, dict(variant, gpus=["apple-m3-max"])]
+check("a variant may name the GPUs it is for", not a.validate_recipe("model", changed, {"server": runtime}))
+for name, gpus in (("no GPU", []), ("something other than a list", "apple-m3-max"), ("an empty name", [""])):
+  changed["variant"] = [variant, dict(variant, gpus=gpus)]
+  check(f"variant gpus reject {name}", any(".variant[1].gpus" in e for e in a.validate_recipe("model", changed, {"server": runtime})))
 for field, value in (("files", ["../weights"]), ("files", ["/weights"]), ("dest", "../outside"), ("dest", "/outside")):
   changed = copy.deepcopy(recipe)
   changed["artifacts"][0][field] = value
@@ -729,6 +735,27 @@ check("a longer context that outgrows a card's VRAM gives way to the shorter one
       a.pick_variant(text_both, dict(big_card, gpus=[card_16]), card_16)[0]["ctx"] == 65536
       and a.pick_variant(text_both, big_card, amd_card)[0]["ctx"] == 131072
       and a.pick_variant(text_both, apu_profile, found_amd[1])[0]["ctx"] == 131072)
+# A variant that names GPUs is for them alone: they take it over the ones that name none, and
+# every other GPU never sees it. Qwen3.6 on an M3, whose driver ends a 2048-token batch.
+any_gpu_variant = {"ctx": 32768, "peak_ram_gib": 21, "peak_gpu_gib": 21, "args": ["-ub", "2048"]}
+m3_variant = dict(any_gpu_variant, gpus=["apple-m3", "apple-m3-pro", "apple-m3-max"], args=["-ub", "512"])
+by_gpu = {"kind": "text", "variant": [any_gpu_variant, m3_variant]}
+def apple(family):
+  return {"vendor": "apple", "family": family, "unified": True, "memory_gib": 24, "vram_gib": 0, "gtt_gib": 0}
+mac_profile = {"ram_gib": 48, "gpus": []}
+check("a variant that names GPUs is the one they take",
+      a.pick_variant(by_gpu, mac_profile, apple("apple-m3-max"))[0] is m3_variant
+      and a.pick_variant(by_gpu, mac_profile, apple("apple-m3-pro"), ctx=32768)[0] is m3_variant)
+check("a variant that names GPUs is not offered to another",
+      a.pick_variant(by_gpu, mac_profile, apple("apple-m1-pro"))[0] is any_gpu_variant
+      and a.pick_variant(by_gpu, mac_profile, apple("apple-m4-pro"))[0] is any_gpu_variant
+      and a.ordered_variants(by_gpu, apple("apple-m1-pro")) == [any_gpu_variant])
+check("a variant may name a vendor", a.pick_variant({"variant": [any_gpu_variant, dict(m3_variant, gpus=["apple"])]}, mac_profile, apple("apple-m2"))[0]["args"] == ["-ub", "512"])
+check("a recipe with variants for other GPUs only has none here",
+      a.pick_variant({"variant": [m3_variant]}, mac_profile, apple("apple-m1-pro")) == (None, "no variants"))
+raises("a context no variant for this GPU has names each of its contexts once",
+       lambda: a.pick_variant(by_gpu, mac_profile, apple("apple-m3-max"), ctx=4096), "have: 32768)")
+
 # Fit goes by the card's size: a card that also drives a desktop can't give the largest variant its
 # 15 GiB, however many models stop, so use sets up the next one that fits what the card can give.
 full_variant = {"peak_ram_gib": 4, "peak_gpu_gib": 15}

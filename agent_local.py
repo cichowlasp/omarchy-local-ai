@@ -1640,6 +1640,13 @@ def validate_recipe(rid, recipe, runtimes, root=None, invalid_runtimes=()):
       errors.append(f"{at}.peak_gpu_gib: must be a {'non-negative' if cpu_rt else 'positive'} number")
     if variant.get("ctx") and runtime and "ctx" not in inputs:
       errors.append(f"{at}: runtime '{runtime_id}' has no ctx input")
+    if "gpus" in variant:
+      gpus = variant["gpus"]
+      if not isinstance(gpus, list) or not gpus:
+        errors.append(f"{at}.gpus: must list the GPUs the variant is for")
+      else:
+        for position, name in enumerate(gpus):
+          _safe_string(name, f"{at}.gpus[{position}]", errors)
   # A video model's clip lengths: the longest it makes, and how its GPU peak grows with the clip,
   # from the variant's peak at reference_frames by gib_per_frame for each frame more.
   if "video" in recipe:
@@ -1893,7 +1900,13 @@ def fits(variant, profile, gpu):
 
 def ordered_variants(recipe, gpu):
   discrete = discrete_gpu(gpu)
-  return sorted(recipe.get("variant", []),
+  # A variant that names GPUs is theirs alone, and they take it over the ones that name none: the
+  # same model run with the settings their driver needs.
+  variants = recipe.get("variant", [])
+  named = {gpu.get("vendor"), gpu.get("family"), gpu_class(gpu.get("family"))}
+  own = [v for v in variants if named & set(v.get("gpus", []))]
+  variants = own or [v for v in variants if "gpus" not in v]
+  return sorted(variants,
                 key=lambda v: (v.get("ctx") or 0, discrete and discrete_variant(v), v["peak_ram_gib"]), reverse=True)
 
 
@@ -1905,9 +1918,10 @@ def pick_variant(recipe, profile, gpu, ctx=None):
   # GPU's share as RAM, which a card's weights don't take.
   variants = ordered_variants(recipe, gpu)
   if ctx:
+    have = sorted({v["ctx"] for v in variants if v.get("ctx")})
     variants = [v for v in variants if v.get("ctx") == ctx]
     if not variants:
-      raise LocalError(f"No measured variant with ctx {ctx} (have: {', '.join(str(v['ctx']) for v in recipe.get('variant', []) if v.get('ctx')) or 'none'})")
+      raise LocalError(f"No measured variant with ctx {ctx} (have: {', '.join(map(str, have)) or 'none'})")
   reasons = []
   for variant in variants:
     ok, reason = fits(variant, profile, gpu)
