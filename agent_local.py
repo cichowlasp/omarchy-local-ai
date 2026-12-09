@@ -6153,6 +6153,12 @@ def _start(args, catalog, profile):
   gpu = choose_gpu(profile, manifest["gpu"])
   # A host Mesa update can rename the libraries the AGX driver loads; mount today's.
   refresh_host_mounts(rid, manifest, gpu)
+  # The Apple GPU limit the panel raised at setup is a sysfs value the kernel resets on
+  # reboot, so a later start raises it again before the headroom check — otherwise the
+  # saved model no longer fits and start only points back at `use`. `raise_gpu_memory`
+  # is a no-op when the model already fits or the limit can't be raised at runtime.
+  if isinstance(gpu, dict) and gpu.get("vendor") == "apple":
+    raise_gpu_memory(manifest["variant"], gpu, detach=not sys.stdin.isatty())
   # Shown as loading from the click on; the memory checks below take seconds.
   clear_error(rid)
   with contextlib.suppress(FileNotFoundError):

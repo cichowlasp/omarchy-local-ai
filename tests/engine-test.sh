@@ -9,6 +9,7 @@ export HOME="$scratch" ENGINE_ROOT="$ROOT" PYTHONDONTWRITEBYTECODE=1
 export XDG_CONFIG_HOME="$HOME/.config"
 
 python3 -I <<'PY'
+import contextlib
 import copy
 import hashlib
 import io
@@ -2170,6 +2171,23 @@ for response, succeeds in (([(200, b"")], False),
     else:
       raises("first start refuses failed authentication or wrong model ID", lambda: a._start(SimpleNamespace(recipe=rid), cat, profile))
       check("failed first check stops the model and retains its check obligation", ("stop", a.unit_name(rid)) in [call.args for call in systemctl.call_args_list] and a.load_model(rid)["unchecked"])
+# A later start on Apple re-raises the runtime GPU limit the kernel reset on reboot.
+apple_start_gpu = {"vendor": "apple", "family": "apple-m1-pro", "memory_gib": 15.6, "max_memory_gib": 23.3,
+                   "apple_limit_sysfs": "/sys/class/drm/renderD128/device/gpu_mem_limit_pct", "render_node": "/dev/dri/renderD128"}
+with patch.object(a, "resolve_model", return_value={"recipe_id": "m", "gpu": "apple-m1-pro", "fileset": "abc",
+                                                     "variant": {"peak_gpu_gib": 21, "peak_ram_gib": 21}, "runtime": {"api": "sdcpp"}}), \
+     patch.object(a, "choose_gpu", return_value=apple_start_gpu), patch.object(a, "repair_unit_hooks"), \
+     patch.object(a, "refresh_host_mounts"), patch.object(a, "clear_error"), patch.object(a, "write_status"), \
+     patch.object(a, "evict_idle_weights"), patch.object(a, "check_headroom", return_value=(100.0, 90.0)), \
+     patch.object(a, "free_memory", return_value=(52.0, 64.0)), patch.object(a, "ensure_image"), \
+     patch.object(a, "ensure_key", return_value="test-key"), patch.object(a, "warm_up"), \
+     patch.object(a, "systemctl", return_value=SimpleNamespace(returncode=0, stdout="")), \
+     patch.object(a, "raise_gpu_memory") as raise_mock:
+  with contextlib.suppress(a.LocalError):
+    a._start(SimpleNamespace(recipe="m"), cat, profile)
+  check("a start on Apple re-raises the runtime GPU memory limit before admission",
+        raise_mock.called and raise_mock.call_args.kwargs["detach"] is (not sys.stdin.isatty()))
+
 check("a pair's memory is both ranks'", a.ram_used_gib({"pair": {"peer": "10.99.1.2"}}, 100.0, 10.0, 120.0, 29.0) == 181.0 and a.ram_used_gib({"pair": {"peer": "10.99.1.2"}}, 100.0, 10.0, None, 29.0) == 180.0 and a.ram_used_gib({}, 100.0, 10.0, None, None) == 90.0)
 check("a pair's memory is shown against both machines", a.nodes_ram_gib({"pair": {"peer": "10.99.1.2"}}, {"ram_gib": 121.9, "pair": {"peer": "10.99.1.2", "ram_gib": 121.7}}) == 243.6 and a.nodes_ram_gib({}, {"ram_gib": 121.9, "pair": {"peer": "10.99.1.2", "ram_gib": 121.7}}) == 121.9)
 check("a pair's memory total is its own peer's, not a later link's", a.nodes_ram_gib({"pair": {"peer": "10.99.1.2"}, "profile": {"pair": {"peer": "10.99.1.2", "ram_gib": 121.7}}}, {"ram_gib": 121.9, "pair": {"peer": "10.99.1.3", "ram_gib": 60.0}}) == 243.6)
