@@ -76,6 +76,22 @@ GPU_TOO_SMALL = "Not enough GPU memory"
 GPU_NOT_USED = "Running without the GPU"
 # What a start reclaims past the model's own need: the kernel keeps its watermarks free.
 RECLAIM_MARGIN_GIB = 2
+DRM_ROOT = "/sys/class/drm"
+APPLE_LIMIT_NAME = "gpu_mem_limit_pct"
+# Run as root with the GPU memory limit sysfs node and whole-percent share (1..99).
+APPLE_GPU_MEMORY_SCRIPT = r"""
+limit_path=$1 pct=$2
+render_dir=${limit_path%/device/gpu_mem_limit_pct}
+if [[ $limit_path != /* || $limit_path == *"/../"* || $limit_path == *"/./"* || $limit_path != */device/gpu_mem_limit_pct || -L $limit_path || ! -f $limit_path || ! ${render_dir##*/} =~ ^renderD[0-9]+$ ]]; then
+  echo "Refusing invalid GPU memory limit path: $limit_path" >&2
+  exit 1
+fi
+if [[ ! $pct =~ ^[1-9][0-9]?$ ]]; then
+  echo "Refusing invalid GPU memory limit percentage: $pct" >&2
+  exit 1
+fi
+printf '%s\n' "$pct" > "$limit_path"
+"""
 # Run as root with the drop-in and the page count. A failed rebuild puts the drop-in back as it
 # was, so the next use rebuilds again rather than finding its value already saved.
 GPU_MEMORY_SCRIPT = r"""
@@ -139,20 +155,33 @@ INTEL_FAMILIES = {"0xb080": "intel-arc-b390", "0x64a0": "intel-arc-140v", "0xe20
 # What a runtime's `gpus` may name besides a GPU class: every GPU of a vendor.
 VENDORS = ("amd", "intel", "nvidia", "apple")
 # Apple Silicon on Linux (the Asahi/AGX driver): the GPU is the SoC's integrated one, exposed as
-# one DRM render node whose driver is `apple`, `asahi` or `aurora` depending on the kernel, with
+# one DRM render node whose driver is `apple`, `asahi`, `aurora`, or a per-generation platform
+# driver (`asahi-g15`..`g18`, `aurora-g15`..`g18`, `asahi_m4`) depending on the kernel, with
 # unified memory reached through Vulkan (Mesa). The family names the SoC chip, from the device
 # tree's compatible strings, so measurements key on the chip the way the hardware names it.
-APPLE_GPU_DRIVERS = ("apple", "asahi", "aurora")
+APPLE_GPU_DRIVERS = (
+  "apple",
+  "asahi", "asahi_m4", "asahi-g15", "asahi-g16", "asahi-g17", "asahi-g18",
+  "aurora", "aurora-g15", "aurora-g16", "aurora-g17", "aurora-g18",
+)
 APPLE_CHIPS = {
   "t8103": "apple-m1", "t6000": "apple-m1-pro", "t6001": "apple-m1-max", "t6002": "apple-m1-ultra",
   "t8112": "apple-m2", "t6020": "apple-m2-pro", "t6021": "apple-m2-max", "t6022": "apple-m2-ultra",
-  "t8122": "apple-m3", "t6030": "apple-m3-pro", "t6034": "apple-m3-max",
+  "t8122": "apple-m3", "t6030": "apple-m3-pro", "t6031": "apple-m3-max", "t6034": "apple-m3-max", "t6032": "apple-m3-ultra",
   "t8132": "apple-m4", "t6040": "apple-m4-pro", "t6041": "apple-m4-max",
+  "t8140": "apple-a18-pro",
+  "t8142": "apple-m5", "t6050": "apple-m5-pro", "t6051": "apple-m5-max",
+  "t8152": "apple-m6",
 }
 # The kernel lets the Apple GPU address `aurora.mem_limit_pct` percent of RAM (device-wide) and
-# each client `aurora.client_mem_limit_pct` (both default 50, boot parameters). A model and its
-# context share the smaller of the two, which no runtime knob raises.
+# each client `aurora.client_mem_limit_pct` (both default 50, boot parameters). Kernels exposing
+# writable `gpu_mem_limit_pct` in sysfs allow raising both limits at runtime without rebooting.
 APPLE_MEM_LIMIT_DEFAULT = 50
+# Linux UAPI constants from <drm/asahi_drm.h> for DRM_IOCTL_ASAHI_GET_PARAMS.
+# DRM_IOCTL_ASAHI_GET_PARAMS = _IOW('d', 0x40, struct drm_asahi_get_params [24 bytes]).
+DRM_IOCTL_ASAHI_GET_PARAMS = 0x40186440
+ASAHI_GET_PARAMS_SIZE = 624
+DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM = 1 << 49
 # Mesa lets its Intel driver address three quarters of RAM, and the kernel's ttm.pages_limit
 # (half of RAM unless raised) caps what the driver may map of it.
 INTEL_MEMORY_SHARE = 0.75
@@ -655,11 +684,39 @@ def apple_memory_share():
   return apple_memory_limits()[1]
 
 
-def apple_gpu_memory(path):
+def _tighter_apple_limit(a, b):
+  return max(a, b) if (a == 0 or b == 0) else min(a, b)
+
+
+def _apple_has_idle_vm_reclaim(render_node):
+  """Ask the AGX driver via DRM_IOCTL_ASAHI_GET_PARAMS whether user VMs reclaim idle memory
+  (DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM). Returns True/False on success, or None if unavailable."""
+  if not render_node:
+    return None
+  try:
+    fd = os.open(render_node, os.O_RDONLY | os.O_CLOEXEC)
+  except OSError:
+    return None
+  try:
+    buf = ctypes.create_string_buffer(ASAHI_GET_PARAMS_SIZE)
+    req = struct.pack("=IIQQ", 0, 0, ctypes.addressof(buf), len(buf))
+    fcntl.ioctl(fd, DRM_IOCTL_ASAHI_GET_PARAMS, req)
+    features = struct.unpack_from("=Q", buf.raw, 0)[0]
+    return bool(features & DRM_ASAHI_FEATURE_IDLE_VM_RECLAIM)
+  except OSError:
+    return None
+  finally:
+    os.close(fd)
+
+
+def apple_gpu_memory(path, reclaimable=False):
   """The Asahi driver's GPU memory accounting, from sysfs: (device-wide limit, per-client limit,
   committed bytes), or None on a kernel that does not expose it. `user_committed` plus
   `kernel_resident` is what the GPU already holds across all clients; `user_kept` is memory the
-  kernel keeps for a client but can reclaim, so it is not counted."""
+  kernel keeps for a client but can reclaim, so it is not counted. On kernels with separate
+  unreclaimable limits (where `limit` / `client_limit` are 0 for reclaimable VMs while
+  `unreclaimable_limit` / `client_unreclaimable_limit` bound non-reclaimable allocations),
+  backends without IDLE_VM_RECLAIM enforce the tighter limits."""
   values = {}
   for line in _read(path).splitlines():
     name, _, value = line.partition(" ")
@@ -667,21 +724,92 @@ def apple_gpu_memory(path):
       values[name] = int(value)
   if "limit" not in values or "client_limit" not in values:
     return None
-  used = values.get("user_committed", 0) + values.get("kernel_resident", 0)
-  return values["limit"], values["client_limit"], max(0, used)
+  limit = values["limit"]
+  client_limit = values["client_limit"]
+  kernel = values.get("kernel_resident", 0)
+  used = values.get("user_committed", 0) + kernel
+  if not reclaimable and ("unreclaimable_limit" in values or "client_unreclaimable_limit" in values):
+    unrec_limit = values.get("unreclaimable_limit", 0)
+    unrec_client = values.get("client_unreclaimable_limit", 0)
+    unrec_used = values.get("user_unreclaimable", values.get("user_committed", 0)) + kernel
+    eff_limit = _tighter_apple_limit(limit, unrec_limit)
+    eff_client = _tighter_apple_limit(client_limit, unrec_client)
+    if eff_limit > 0:
+      rooms = []
+      if limit > 0:
+        rooms.append(max(0, limit - used))
+      if unrec_limit > 0:
+        rooms.append(max(0, unrec_limit - unrec_used))
+      used = max(0, eff_limit - min(rooms)) if rooms else used
+    limit, client_limit = eff_limit, eff_client
+  return limit, client_limit, max(0, used)
 
 
-def apple_gpus(ram_gib, drm_root="/sys/class/drm", compat_root="/proc/device-tree"):
+def apple_gpu_limit_pct(ram_gib):
+  """The whole-percent share of RAM leaving RESERVE_GIB for the desktop, in sysfs 1..99."""
+  if ram_gib <= RESERVE_GIB:
+    return 0
+  return min(99, max(1, int((ram_gib - RESERVE_GIB) * 100 / ram_gib)))
+
+
+def apple_limit_writable(path):
+  """Whether an Apple GPU's runtime gpu_mem_limit_pct sysfs node exists and can be written."""
+  if not isinstance(path, str) or not path or CONTROL_RE.search(path) or os.path.islink(path) or not os.path.isfile(path):
+    return False
+  try:
+    st = os.stat(path)
+    if not (st.st_mode & 0o200):
+      return False
+    if os.geteuid() == 0 and not os.access(path, os.W_OK):
+      return False
+    if hasattr(os, "statvfs") and hasattr(os, "ST_RDONLY"):
+      if os.statvfs(path).f_flag & os.ST_RDONLY:
+        return False
+  except OSError:
+    return False
+  return True
+
+
+def _valid_apple_limit_path(path, render_node=""):
+  if not isinstance(path, str) or not path or CONTROL_RE.search(path) or ".." in path.split("/"):
+    return False
+  root = os.path.abspath(DRM_ROOT).rstrip("/")
+  match = re.fullmatch(re.escape(root) + r"/(renderD[0-9]+)/device/" + re.escape(APPLE_LIMIT_NAME), path)
+  if not match:
+    return False
+  if not render_node or render_node != f"/dev/dri/{match.group(1)}":
+    return False
+  if os.path.islink(path) or not os.path.isfile(path):
+    return False
+  if root == "/sys/class/drm" and not os.path.realpath(path).startswith("/sys/"):
+    return False
+  return True
+
+
+def _read_apple_limit_pct(path):
+  text = _read(path).strip()
+  if not text.isdigit():
+    return None
+  pct = int(text)
+  return 1.0 if (pct == 0 or pct >= 100) else pct / 100
+
+
+def apple_gpus(ram_gib, drm_root=None, compat_root="/proc/device-tree", dev_dri=None):
   """The Apple Silicon GPU on Linux (the Asahi/AGX driver): one render node with unified memory,
   Vulkan through Mesa. Machines running macOS have no such node — and their Podman VM has no GPU
   either — so this only ever fires on Apple Silicon Linux."""
   chip = apple_chip(compat_root)
   if not chip:
     return []
+  if drm_root is None:
+    drm_root = DRM_ROOT
+  if dev_dri is None and drm_root == "/sys/class/drm":
+    dev_dri = "/dev/dri"
   device_share, client_share = apple_memory_limits()
   gpus = []
   try:
-    renders = sorted(name for name in os.listdir(drm_root) if name.startswith("renderD"))
+    renders = sorted((name for name in os.listdir(drm_root) if re.fullmatch(r"renderD[0-9]+", name)),
+                     key=lambda name: int(name[7:]))
   except OSError:
     return gpus
   for render in renders:
@@ -689,8 +817,25 @@ def apple_gpus(ram_gib, drm_root="/sys/class/drm", compat_root="/proc/device-tre
     driver = os.path.basename(os.path.realpath(os.path.join(device, "driver"))) if os.path.isdir(os.path.join(device, "driver")) else ""
     if driver not in APPLE_GPU_DRIVERS:
       continue
+    reclaimable = bool(_apple_has_idle_vm_reclaim(os.path.join(dev_dri, render)) if dev_dri else False)
     memory_path = os.path.join(device, "gpu_memory")
-    memory = apple_gpu_memory(memory_path)
+    memory = apple_gpu_memory(memory_path, reclaimable=reclaimable)
+    limit_path = os.path.join(device, APPLE_LIMIT_NAME)
+    writable_limit = apple_limit_writable(limit_path) and (drm_root != "/sys/class/drm" or os.path.realpath(limit_path).startswith("/sys/"))
+    if memory:
+      limit, client_limit, _ = memory
+      # In sysfs gpu_memory, 0 for limit means no device-wide cap and 0 for client_limit means the
+      # device limit, matching the aurora.mem_limit_pct / client_mem_limit_pct kernel semantics.
+      device_gib = gib(limit) if limit > 0 else ram_gib
+      client_gib = min(device_gib, gib(client_limit)) if client_limit > 0 else device_gib
+    else:
+      pct_share = _read_apple_limit_pct(limit_path) if (not os.path.islink(limit_path) and os.path.isfile(limit_path)) else None
+      if pct_share is not None:
+        device_gib = ram_gib * pct_share
+        client_gib = ram_gib * pct_share
+      else:
+        device_gib = ram_gib * device_share
+        client_gib = ram_gib * client_share
     gpus.append({
       "vendor": "apple",
       "family": APPLE_CHIPS.get(chip, f"apple-{chip}"),
@@ -699,9 +844,11 @@ def apple_gpus(ram_gib, drm_root="/sys/class/drm", compat_root="/proc/device-tre
       "vram_gib": 0,
       "gtt_gib": 0,
       "unified": True,
-      "memory_gib": round(gib(memory[1]) if memory else ram_gib * client_share, 2),
-      "device_memory_gib": round(gib(memory[0]) if memory else ram_gib * device_share, 2),
+      "memory_gib": round(client_gib, 2),
+      "device_memory_gib": round(device_gib, 2),
       "apple_memory_sysfs": memory_path,
+      "apple_limit_sysfs": limit_path if writable_limit else "",
+      "apple_reclaimable": reclaimable,
       "sysfs": "",
     })
     break
@@ -713,11 +860,18 @@ def gpu_memory_ceiling_gib(gpu, ram_gib):
   BIOS UMA carve-out plus all of Linux-visible RAM but the desktop's reserve (since BIOS carves
   UMA VRAM out before Linux computes MemTotal, so vram_gib and GTT are disjoint), an Intel one's
   to the three quarters Mesa lets it address (xe sizes its own share at all of RAM, so the
-  kernel's page limit is all that holds it lower), any other GPU has what it has."""
+  kernel's page limit is all that holds it lower), an Apple one's to the desktop-preserving
+  percentage when sysfs gpu_mem_limit_pct is writable, any other GPU has what it has."""
   if gpu["vendor"] == "amd" and gpu.get("unified"):
     return round(max(gpu["memory_gib"], _uma_vram_gib(gpu) + max(0, ram_gib - RESERVE_GIB)), 2)
   if gpu["vendor"] == "intel" and gpu.get("unified"):
     return round(max(gpu["memory_gib"], min(ram_gib * INTEL_MEMORY_SHARE, ram_gib - RESERVE_GIB)), 2)
+  if gpu["vendor"] == "apple" and gpu.get("unified"):
+    if apple_limit_writable(gpu.get("apple_limit_sysfs", "")):
+      pct = apple_gpu_limit_pct(ram_gib)
+      if pct > 0:
+        return round(max(gpu["memory_gib"], ram_gib * pct / 100), 2)
+    return gpu["memory_gib"]
   return gpu["memory_gib"]
 
 
@@ -732,7 +886,7 @@ def pending_pages_limit():
 
 def gpu_memory_pending(variant, gpu):
   """Whether a raised cap waits for the next boot, and covers the variant once it applies."""
-  if not gpu.get("unified"):
+  if not gpu.get("unified") or gpu.get("vendor") not in ("amd", "intel"):
     return False
   pending = pending_pages_limit()
   current = int(_read(TTM_PAGES_LIMIT, "0") or 0)
@@ -742,7 +896,7 @@ def gpu_memory_pending(variant, gpu):
 def gpu_short_error(variant, gpu):
   """Why a variant can't start on what the GPU addresses now: a reboot when a raised cap is
   waiting for it, otherwise the shortfall, and that use raises the cap where it can."""
-  if gpu["vendor"] == "apple":
+  if gpu["vendor"] == "apple" and not gpu.get("apple_limit_sysfs"):
     return LocalError(f"the GPU addresses {gpu['memory_gib']:.1f} GiB and the model needs {variant['peak_gpu_gib']:g}: "
                       f"raise the driver's share of RAM with aurora.mem_limit_pct=75 aurora.client_mem_limit_pct=0 "
                       f"in /etc/default/grub, then omarchy-mac-boot-update and reboot", short=GPU_TOO_SMALL)
@@ -753,13 +907,49 @@ def gpu_short_error(variant, gpu):
   return LocalError(f"the GPU addresses {gpu['memory_gib']:.1f} GiB and the model needs {variant['peak_gpu_gib']:g}{hint}", short=GPU_TOO_SMALL)
 
 
+def _raise_apple_gpu_memory(gpu, detach=False):
+  limit_path = gpu.get("apple_limit_sysfs", "")
+  if not _valid_apple_limit_path(limit_path, gpu.get("render_node", "")) or not apple_limit_writable(limit_path):
+    raise LocalError("Refusing an invalid or unwritable Apple GPU memory limit path")
+  ram_gib = gib(meminfo().get("MemTotal", 0))
+  pct = apple_gpu_limit_pct(ram_gib)
+  if pct <= 0:
+    raise LocalError("Couldn't determine system RAM for GPU memory limit")
+  limit_gib = ram_gib * pct / 100
+  current_share = _read_apple_limit_pct(limit_path)
+  if current_share is not None and round(current_share * 100) >= pct:
+    raise LocalError(f"The kernel already lets the GPU map {ram_gib * current_share:.1f} GiB, but it addresses {gpu['memory_gib']:.1f}")
+  say(f"Raising the GPU memory limit to {limit_gib:.0f} GiB ({pct}% of RAM)")
+  argv = ["pkexec" if detach else "sudo", "/usr/bin/bash", "-c", APPLE_GPU_MEMORY_SCRIPT, "omarchy-local-ai", limit_path, str(pct)]
+  status = subprocess.run(argv).returncode
+  if detach and status == 126:
+    raise LocalError("Authentication was cancelled")
+  if status != 0:
+    raise LocalError("Couldn't raise the GPU memory limit (see above)")
+  memory = apple_gpu_memory(gpu.get("apple_memory_sysfs", ""), reclaimable=gpu.get("apple_reclaimable", False))
+  if memory:
+    limit, client_limit, _ = memory
+    device_gib = gib(limit) if limit > 0 else ram_gib
+    client_gib = min(device_gib, gib(client_limit)) if client_limit > 0 else device_gib
+  else:
+    device_gib = limit_gib
+    client_gib = limit_gib
+  gpu["device_memory_gib"] = round(device_gib, 2)
+  gpu["memory_gib"] = round(client_gib, 2)
+  gpu["max_memory_gib"] = gpu_memory_ceiling_gib(gpu, ram_gib)
+
+
 def raise_gpu_memory(variant, gpu, detach=False):
   """Raises a unified GPU's memory cap when the variant needs more than the GPU addresses now.
-  It applies at the next boot, so the model starts once the machine has rebooted. The panel's
-  setup has no terminal for sudo, so polkit asks for the password instead."""
+  On AMD and Intel it applies at the next boot, so the model starts once the machine has
+  rebooted. On Apple Silicon with sysfs gpu_mem_limit_pct it applies at runtime without a reboot.
+  The panel's setup has no terminal for sudo, so polkit asks for the password instead."""
   if variant["peak_gpu_gib"] <= 0 or gpu["vendor"] == "cpu":
     return
   if variant["peak_gpu_gib"] <= gpu["memory_gib"] or variant["peak_gpu_gib"] > gpu.get("max_memory_gib", gpu["memory_gib"]):
+    return
+  if gpu["vendor"] == "apple":
+    _raise_apple_gpu_memory(gpu, detach)
     return
   pages = gpu_pages_limit(meminfo().get("MemTotal", 0))
   limit_gib = gib(pages * os.sysconf("SC_PAGE_SIZE")) + _uma_vram_gib(gpu)
@@ -1672,7 +1862,7 @@ def fits(variant, profile, gpu):
   ceiling = gpu.get("max_memory_gib", gpu["memory_gib"])
   if variant["peak_gpu_gib"] > 0 and variant["peak_gpu_gib"] > ceiling:
     reason = f"needs {variant['peak_gpu_gib']:g} GiB GPU-addressable memory, this GPU has {ceiling:.1f}"
-    if gpu.get("vendor") == "apple":
+    if gpu.get("vendor") == "apple" and not gpu.get("apple_limit_sysfs"):
       reason += ("; raise aurora.mem_limit_pct and set aurora.client_mem_limit_pct=0 in /etc/default/grub, "
                  "then omarchy-mac-boot-update and reboot")
     return False, reason
@@ -2628,14 +2818,23 @@ APPLE_DRIVER_SKIP = frozenset({
 })
 
 
+def _safe_host_lib(path):
+  return (isinstance(path, str) and path.startswith(("/usr/lib/", "/usr/lib64/", "/lib/", "/lib64/"))
+          and not path.endswith("/") and ".." not in path.split("/") and ":" not in path
+          and not CONTROL_RE.search(path))
+
+
 def host_library_deps(path):
   """The host shared libraries path loads, as ldd resolves them, minus the C and C++ runtime the
   image carries. An AGX driver is a host package built against the host's Mesa, so its userspace
   dependencies (libdrm, libxcb, libwayland, libdisplay-info) have to come from the host too; a
   slim image carries none of them."""
+  if not _safe_host_lib(path):
+    return []
+  clean_env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C"}
   try:
     out = subprocess.run(["ldd", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                         text=True, timeout=10, check=False).stdout
+                         text=True, timeout=10, check=False, env=clean_env).stdout
   except (OSError, subprocess.SubprocessError):
     return []
   deps = []
@@ -2647,7 +2846,7 @@ def host_library_deps(path):
       dep = line.split("(", 1)[0].strip()
     else:
       continue
-    if os.path.basename(dep) in APPLE_DRIVER_SKIP or not os.path.isfile(dep):
+    if os.path.basename(dep) in APPLE_DRIVER_SKIP or not _safe_host_lib(dep) or not os.path.isfile(dep):
       continue
     if dep not in deps:
       deps.append(dep)
@@ -2675,10 +2874,11 @@ def apple_vulkan_mounts():
     if not os.path.isfile(path):
       continue
     try:
-      library = json.loads(_read(path)).get("ICD", {}).get("library_path", "")
+      icd = json.loads(_read(path))
     except ValueError:
       continue
-    if library and os.path.isfile(library):
+    library = icd.get("ICD", {}).get("library_path", "") if isinstance(icd, dict) and isinstance(icd.get("ICD"), dict) else ""
+    if _safe_host_lib(library) and os.path.isfile(library):
       mounts.append(f"{library}:{library}:ro")
       mounts += [f"{dep}:{dep}:ro" for dep in host_library_deps(library)]
       break
@@ -3498,10 +3698,15 @@ def free_memory(gpu):
     # already holds across all clients. A new client may address its own limit, and all clients
     # together only what the device has left; `available` still guards host RAM, and unrelated
     # tmpfs is not charged to the GPU.
-    memory = apple_gpu_memory(gpu.get("apple_memory_sysfs", ""))
+    memory = apple_gpu_memory(gpu.get("apple_memory_sysfs", ""), reclaimable=gpu.get("apple_reclaimable", False))
     if memory:
       limit, client_limit, used = memory
-      gpu_free = min(available, gib(client_limit), gib(max(0, limit - used)))
+      bounds = [available]
+      if client_limit > 0:
+        bounds.append(gib(client_limit))
+      if limit > 0:
+        bounds.append(gib(max(0, limit - used)))
+      gpu_free = min(bounds)
     else:
       # An older kernel without gpu_memory: the smaller of the cmdline limits is all we know.
       gpu_free = min(available, gpu["memory_gib"])
@@ -4660,6 +4865,8 @@ def refresh_host_mounts(rid, manifest, gpu):
   AGX driver loads, leaving the unit mounting paths that no longer exist. Every start renders
   the unit again from the manifest's own setup and today's GPU, so the image and settings the
   model was set up with stay, and only the host-dependent lines follow the host."""
+  if not isinstance(gpu, dict) or gpu.get("vendor") != "apple":
+    return
   recipe = manifest.get("recipe")
   runtime = manifest.get("runtime")
   if not recipe or not runtime:
