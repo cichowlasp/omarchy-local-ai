@@ -179,3 +179,11 @@ recipes = ["qwen3.6-35b-a3b-llamacpp-vulkan"]
 gpu = "apple-m4-pro"
 ram_class = 64
 recipes = ["qwen3.6-35b-a3b-llamacpp-vulkan"]
+
+# On an M1 Max (62.8 GiB reported, 64 GB class) Qwen4 35B-A3B's 64K UD-Q3_K_XL build loads in
+# 13 s at 20.4 GiB and decodes at 30.3 tok/s short, 27.9 tok/s at 31.7K and 29.9 on the edit,
+# with 179.2 tok/s prefill (jonh-favo's record, GPU limit at 75%).
+[[class]]
+gpu = "apple-m1-max"
+ram_class = 64
+recipes = ["qwen4-35b-a3b-llamacpp-vulkan"]

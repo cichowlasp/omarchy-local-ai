@@ -11,6 +11,10 @@ reasoning_efforts = ["low", "high", "xhigh"]
 gpu = "apple-m1-pro"
 measured = "measurements/qwen4-35b-a3b-llamacpp-vulkan-apple-m1-pro.toml"
 
+[[hardware]]
+gpu = "apple-m1-max"
+measured = "measurements/qwen4-35b-a3b-llamacpp-vulkan-apple-m1-max.toml"
+
 # Unsloth's Dynamic 2.0 UD-Q3_K_XL build of Qwen4-35B-A3B (18.0 GiB main weights + 10.7 GiB
 # Engram n-gram table) and the BF16 vision projector (861 MiB). The K-quants take the AGX GPU's
 # fast matmul path; the IQ builds the other 32 GB recipes run (UD-IQ3_S, UD-IQ4_XS) decode many
